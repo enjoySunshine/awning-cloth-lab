@@ -1,10 +1,19 @@
 import { config } from '../config';
+import { iMatrix } from '../constants';
 import type { Abortable, TCrossOrigin, TMat2D, TSize } from '../typedefs';
 import { ifNaN } from '../util/internals/ifNaN';
 import { uid } from '../util/internals/uid';
 import { loadImage } from '../util/misc/objectEnlive';
 import { pick } from '../util/misc/pick';
 import { toFixed } from '../util/misc/toFixed';
+import {
+  createScaleMatrix,
+  createTranslateMatrix,
+  invertTransform,
+  multiplyTransformMatrices,
+} from '../util/misc/matrix';
+import { matrixToSVG } from '../util/misc/svgExport';
+import { parseTransformAttribute } from '../parser/parseTransformAttribute';
 import { classRegistry } from '../ClassRegistry';
 import type {
   PatternRepeat,
@@ -178,7 +187,10 @@ export class Pattern {
           : ifNaN((patternSource as HTMLImageElement).height / height, 0);
 
     return [
-      `<pattern id="SVGID_${escapeXml(id)}" x="${patternOffsetX}" y="${patternOffsetY}" width="${patternWidth}" height="${patternHeight}">`,
+      `<pattern id="SVGID_${escapeXml(id)}" x="${patternOffsetX}" y="${patternOffsetY}" width="${patternWidth}" height="${patternHeight}"${this._toSVGPatternTransform(
+        width,
+        height,
+      )}>`,
       `<image x="0" y="0" width="${
         (patternSource as HTMLImageElement).width
       }" height="${
@@ -187,6 +199,35 @@ export class Pattern {
       `</pattern>`,
       '',
     ].join('\n');
+  }
+
+  /**
+   * Converts {@link Pattern#patternTransform} (expressed in object pixel space,
+   * relative to the object's center) to an SVG `patternTransform` attribute.
+   *
+   * SVG patterns default to `objectBoundingBox` units with origin at the
+   * object's top-left corner, while fabric applies the matrix in the object's
+   * local space with origin at the object's center.
+   *
+   * The returned matrix maps the fabric space to the SVG space so that a round
+   * trip through {@link Pattern.fromElement} restores the exact same pattern.
+   */
+  _toSVGPatternTransform(width: number, height: number): string {
+    const t = this.patternTransform;
+    if (!t) {
+      return '';
+    }
+    // fabric: point p' = C(S(p)) where S is the pattern matrix and C is the
+    // translation to the object center; SVG: point q' = T(q) in bounding box
+    // units where a fabric point p equals (p + center) scaled by 1 / size.
+    const toBoundingBox = multiplyTransformMatrices(
+      createScaleMatrix(1 / width, 1 / height),
+      multiplyTransformMatrices(
+        createTranslateMatrix(width / 2, height / 2),
+        t,
+      ),
+    );
+    return ` patternTransform="${matrixToSVG(toBoundingBox)}"`;
   }
   /* _TO_SVG_END_ */
 
@@ -210,6 +251,87 @@ export class Pattern {
       source: img,
     });
   }
+
+  /* _FROM_SVG_START_ */
+  /**
+   * Creates a Pattern instance from an SVG `<pattern>` element.
+   *
+   * Only the subset emitted by {@link Pattern#toSVG} is supported: a single
+   * `<image>` child, `objectBoundingBox` units (the default when
+   * `patternUnits` / `patternContentUnits` are absent) and an optional
+   * `patternTransform` matrix. The matrix is converted back from bounding box
+   * units (origin at the object's top-left corner) to fabric object space
+   * (origin at the object's center).
+   *
+   * @param element the SVG pattern element
+   * @param instance the fabric object the pattern fills
+   * @param options image loading options
+   */
+  static async fromElement(
+    element: SVGPatternElement,
+    instance: { width: number; height: number },
+    options?: Abortable,
+  ): Promise<Pattern> {
+    const imageElement = element.querySelector('image');
+    const source =
+      imageElement?.getAttribute('xlink:href') ||
+      imageElement?.getAttribute('href') ||
+      '';
+    const img = await loadImage(source, options ?? {});
+    const { width, height } = instance;
+
+    const repeat = this._parseRepeat(element);
+    const pattern = new this({
+      source: img,
+      repeat,
+      offsetX: this._parseOffset(element.getAttribute('x'), width),
+      offsetY: this._parseOffset(element.getAttribute('y'), height),
+    });
+
+    const svgTransform = parseTransformAttribute(
+      element.getAttribute('patternTransform') || '',
+    );
+    if (svgTransform.some((value, index) => value !== iMatrix[index])) {
+      // inverse of the conversion done in _toSVGPatternTransform:
+      // svg = scale(1/size) * translate(center) * fabric
+      pattern.patternTransform = multiplyTransformMatrices(
+        invertTransform(
+          multiplyTransformMatrices(
+            createScaleMatrix(1 / width, 1 / height),
+            createTranslateMatrix(width / 2, height / 2),
+          ),
+        ),
+        svgTransform,
+      );
+    }
+    return pattern;
+  }
+
+  private static _parseRepeat(element: SVGPatternElement): PatternRepeat {
+    const widthAttr = element.getAttribute('width');
+    const heightAttr = element.getAttribute('height');
+    const tilesX = !widthAttr || parseFloat(widthAttr) < 1;
+    const tilesY = !heightAttr || parseFloat(heightAttr) < 1;
+    if (tilesX && tilesY) {
+      return 'repeat';
+    }
+    if (!tilesX && tilesY) {
+      return 'repeat-y';
+    }
+    if (tilesX && !tilesY) {
+      return 'repeat-x';
+    }
+    return 'no-repeat';
+  }
+
+  private static _parseOffset(
+    value: string | null,
+    objectSize: number,
+  ): number {
+    const parsed = value === null ? 0 : parseFloat(value);
+    return Number.isFinite(parsed) ? parsed * objectSize : 0;
+  }
+  /* _FROM_SVG_END_ */
 }
 
 classRegistry.setClass(Pattern);

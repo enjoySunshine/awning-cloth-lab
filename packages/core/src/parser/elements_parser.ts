@@ -1,6 +1,7 @@
 import { Gradient } from '../gradient/Gradient';
 import { Group } from '../shapes/Group';
 import { FabricImage } from '../shapes/Image';
+import { Pattern } from '../Pattern/Pattern';
 import { classRegistry } from '../ClassRegistry';
 import {
   invertTransform,
@@ -12,6 +13,7 @@ import type { FabricObject } from '../shapes/Object/FabricObject';
 import { Point } from '../Point';
 import { CENTER, FILL, STROKE } from '../constants';
 import { getGradientDefs } from './getGradientDefs';
+import { getPatternDefs } from './getPatternDefs';
 import { getCSSRules } from './getCSSRules';
 import type { LoadImageOptions } from '../util';
 import type { CSSRules, TSvgReviverCallback } from './typedefs';
@@ -22,12 +24,6 @@ import { parseTransformAttribute } from './parseTransformAttribute';
 
 const findTag = (el: Element) =>
   classRegistry.getSVGClass(getTagName(el).toLowerCase());
-
-type StorageType = {
-  fill: SVGGradientElement;
-  stroke: SVGGradientElement;
-  clipPath: Element[];
-};
 
 type NotParsedFabricObject = FabricObject & {
   clipPath?: string | FabricObject['clipPath'];
@@ -42,6 +38,7 @@ export class ElementsParser {
   declare doc: Document;
   declare clipPaths: Record<string, Element[]>;
   declare gradientDefs: Record<string, SVGGradientElement>;
+  declare patternDefs: Record<string, SVGPatternElement>;
   declare cssRules: CSSRules;
 
   constructor(
@@ -58,6 +55,7 @@ export class ElementsParser {
     this.doc = doc;
     this.clipPaths = clipPaths;
     this.gradientDefs = getGradientDefs(doc);
+    this.patternDefs = getPatternDefs(doc);
     this.cssRules = getCSSRules(doc);
   }
 
@@ -77,6 +75,8 @@ export class ElementsParser {
       );
       this.resolveGradient(obj, el, FILL);
       this.resolveGradient(obj, el, STROKE);
+      await this.resolvePattern(obj, el, FILL);
+      await this.resolvePattern(obj, el, STROKE);
       if (obj instanceof FabricImage && obj._originalElement) {
         removeTransformMatrixForSvgParsing(
           obj,
@@ -99,14 +99,24 @@ export class ElementsParser {
   ): { def: SVGGradientElement; id: string } | undefined;
   extractPropertyDefinition(
     obj: NotParsedFabricObject,
+    property: 'fill' | 'stroke',
+    storage: Record<string, SVGPatternElement>,
+  ): { def: SVGPatternElement; id: string } | undefined;
+  extractPropertyDefinition(
+    obj: NotParsedFabricObject,
     property: 'clipPath',
     storage: Record<string, Element[]>,
   ): { def: Element[]; id: string } | undefined;
   extractPropertyDefinition(
     obj: NotParsedFabricObject,
     property: 'fill' | 'stroke' | 'clipPath',
-    storage: Record<string, StorageType[typeof property]>,
-  ): { def: StorageType[typeof property]; id: string } | undefined {
+    storage: Record<string, SVGGradientElement | SVGPatternElement | Element[]>,
+  ):
+    | {
+        def: SVGGradientElement | SVGPatternElement | Element[];
+        id: string;
+      }
+    | undefined {
     const value = obj[property];
     if (typeof value !== 'string') {
       return undefined;
@@ -141,6 +151,26 @@ export class ElementsParser {
         opacity: opacityAttr,
       } as SVGOptions);
       obj.set(property, gradient);
+    }
+  }
+
+  async resolvePattern(
+    obj: NotParsedFabricObject,
+    _el: Element,
+    property: 'fill' | 'stroke',
+  ) {
+    const patternDefinition = this.extractPropertyDefinition(
+      obj,
+      property,
+      this.patternDefs,
+    );
+    if (patternDefinition) {
+      const pattern = await Pattern.fromElement(
+        patternDefinition.def,
+        obj,
+        this.options,
+      );
+      obj.set(property, pattern);
     }
   }
 
